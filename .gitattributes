@@ -1,0 +1,6 @@
+# Linux line endings everywhere: the dependency patches do not apply with CRLF (Windows clones)
+* text=auto eol=lf
+*.png binary
+*.pdf binary
+*.tar binary
+*.gz binary

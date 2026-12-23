@@ -1,0 +1,1182 @@
+diff
+--- a/source/app/encodeApp.cpp	2026-12-23 11:13:05.122382800 +0100
++++ b/source/app/encodeApp.cpp	2026-11-10 18:30:52.000000000 +0100
+@@ -137,7 +137,8 @@
+                           params.encParams.groupOfFramesMaxSize,
+                           params.encParams.analyzeGof,
+                           params.encParams.basemeshGOPList,
+-                          params.inputMeshPath);
++                          params.inputMeshPath,
++                          params.encParams.gofSplitAtIntra);
+     if (params.encParams.analyzeGof && params.encParams.basemeshGOPSize > 0) {
+       sequenceInfo.applyGOP(params.encParams.basemeshGOPList,
+                             params.inputMeshPath);
+diff
+--- a/source/app/encodeParams.h	2026-12-23 11:13:05.135391900 +0100
++++ b/source/app/encodeParams.h	2026-11-10 18:30:52.000000000 +0100
+@@ -410,6 +410,10 @@
+       encParams.analyzeGof,
+       encParams.analyzeGof,
+       "Analyze group of frames")
++    ("gofSplitAtIntra",
++      encParams.gofSplitAtIntra,
++      encParams.gofSplitAtIntra,
++      "With analyzeGof: start a new group of frames at every intra base mesh")
+ 
+   (po::Section("Geometry decimate"))
+     ("target",
+@@ -1051,6 +1055,29 @@
+       encParams.textureTransferPaddingDilateIterationCount,
+       encParams.textureTransferPaddingDilateIterationCount,
+       "Texture transfer padding dilate iteration count")
++    ("textureTransferBoundarySmoothingIterationCount",
++      encParams.textureTransferBoundarySmoothingIterationCount,
++      encParams.textureTransferBoundarySmoothingIterationCount,
++      "Occupancy-aware smoothing iterations applied to already-sampled texels "
++      "only, before background padding -- softens hard per-patch/per-triangle "
++      "color-boundary seams from point-cloud-based texture transfer. 0 = off.")
++    ("textureTransferSeamSmoothingIterationCount",
++      encParams.textureTransferSeamSmoothingIterationCount,
++      encParams.textureTransferSeamSmoothingIterationCount,
++      "Smoothing iterations applied AFTER background padding, restricted to "
++      "texels that were unoccupied before padding ran (the 1-texel seam gap "
++      "between adjacent independently-sampled triangles/patches). 0 = off.")
++    ("textureTransferNormalRejectEnable",
++      encParams.textureTransferNormalRejectEnable,
++      encParams.textureTransferNormalRejectEnable,
++      "Reject KD-tree color-transfer neighbors whose normal disagrees with "
++      "the target point's normal (thin/folded geometry can otherwise pull "
++      "color from the wrong physical surface). 0 = off (default).")
++    ("textureTransferNormalRejectDotThreshold",
++      encParams.textureTransferNormalRejectDotThreshold,
++      encParams.textureTransferNormalRejectDotThreshold,
++      "Minimum normal dot product to accept a color-transfer neighbor when "
++      "textureTransferNormalRejectEnable is on.")
+     ("textureTransferPaddingMethod",
+       encParams.textureTransferPaddingMethod,
+       encParams.textureTransferPaddingMethod,
+diff
+--- a/source/lib/vmeshCommon/util/mesh.hpp	2026-12-23 11:13:07.590782300 +0100
++++ b/source/lib/vmeshCommon/util/mesh.hpp	2026-11-09 21:01:30.000000000 +0100
+@@ -4918,14 +4918,19 @@
+   const auto At = A.transpose();
+   const auto itCount =
+     maxIterationCount == -1 ? pointCount * 2 : maxIterationCount;
+-  VecN<T> b(n);
+-  VecN<T> x(pointCount);
+-  VecN<T> y(n);
+-  VecN<T> p(pointCount);
+-  VecN<T> r(pointCount);
+-  VecN<T> q(pointCount);
+-  b = T(0);
++  // [VDMC-Improved] The x, y and z systems are independent (shared read-only
++  // A/At, each writes its own coordinate): solve them on separate threads with
++  // private work vectors. Every solve runs exactly the same arithmetic in the
++  // same order as before, so the result is bit-identical.
++#pragma omp parallel for schedule(static, 1)
+   for (int32_t dim = 0; dim < 3; ++dim) {
++    VecN<T> b(n);
++    VecN<T> x(pointCount);
++    VecN<T> y(n);
++    VecN<T> p(pointCount);
++    VecN<T> r(pointCount);
++    VecN<T> q(pointCount);
++    b = T(0);
+     x = T(0);
+     for (int32_t i = 0; i < pointCount; ++i) {
+       b[pointCount + i] =
+diff
+--- a/source/lib/vmeshDecoder/decoder.cpp	2026-12-23 11:13:07.779765900 +0100
++++ b/source/lib/vmeshDecoder/decoder.cpp	2026-11-09 19:09:43.000000000 +0100
+@@ -36,6 +36,7 @@
+ #include "decoder.hpp"
+ 
+ #include <cstdio>
++#include <cstdlib>
+ #include <sstream>
+ #include <iostream>
+ 
+@@ -902,6 +903,16 @@
+         << "**********************************************************\n";
+     }
+   }
++  // VDMC_DUMP_STAGES=<dir>: keep the dequantised wavelet coefficients and the subdivided mesh (no displacement yet)
++  // so the stages can be written below (base, subdivided, + LoD 0, + LoD 0..1, ...). Off when the variable is unset.
++  const char* dumpStagesDir = std::getenv("VDMC_DUMP_STAGES");
++  std::vector<Vec3<MeshType>> dumpDequant;
++  TriangleMesh<MeshType>      dumpSubdiv;
++  if (dumpStagesDir != nullptr && displacementCodedType != 0) {
++    dumpDequant = submeshRecDisp;
++    dumpSubdiv  = rec;
++  }
++
+   //11.2.6  Inverse transform
+   if (displacementCodedType != 0 && baseDecodedPatch.transformMethod) {
+     auto lodCount = recSubmesh.subdivInfoLevelOfDetails.size();
+@@ -963,6 +974,62 @@
+     std::cout
+       << "**********************************************************\n";
+   }
++
++  // Stage dump: the same inverse transform + displacement as above, but with the wavelet coefficients of the finer
++  // levels of detail set to 0, so each file shows what one more level adds:
++  //   f####_s#_0_base.obj        decoded base mesh
++  //   f####_s#_1_subdiv.obj      subdivided base, no displacement (same shape as the base)
++  //   f####_s#_2_lod0.obj ...    + coefficients of LoD 0 only, then LoD 0..1, ... (last file = full decoded result)
++  if (dumpStagesDir != nullptr && displacementCodedType != 0) {
++    const auto& lods = recSubmesh.subdivInfoLevelOfDetails;
++    const LiftingTransformParameters& trParams =
++      baseDecodedPatch.transformParameters;
++    auto asve = projAsps.getAsveExtension();
++    // frameIndex restarts at 0 in every GOF: number the dumps by decode order instead
++    static int32_t dumpFrame = -1;
++    if (submeshIndexInBaseMesh == 0) ++dumpFrame;
++    char name[2048];
++    snprintf(name, sizeof(name), "%s/f%04d_s%d_0_base.obj", dumpStagesDir,
++             dumpFrame, submeshIndexInBaseMesh);
++    decodedSubmesh.base.save(name);
++    snprintf(name, sizeof(name), "%s/f%04d_s%d_1_subdiv.obj", dumpStagesDir,
++             dumpFrame, submeshIndexInBaseMesh);
++    dumpSubdiv.save(name);
++    for (int32_t k = 0; k < (int32_t)lods.size(); ++k) {
++      auto keep = (size_t)lods[k].pointCount;
++      auto disp = dumpDequant;
++      for (size_t v = keep; v < disp.size(); ++v) disp[v] = Vec3<MeshType>(0);
++      TriangleMesh<MeshType> m = dumpSubdiv;
++      if (baseDecodedPatch.transformMethod) {
++        computeInverseLinearLifting(disp,
++                                    lods,
++                                    recSubmesh.subdivEdges,
++                                    m.valences(),
++                                    trParams.getValenceUpdateWeightFlag(),
++                                    trParams.liftingOffsetValues_,
++                                    asve.getAsveLiftingOffsetPresentFlag(),
++                                    trParams.predWeight_,
++                                    trParams.updateWeight_,
++                                    trParams.getSkipUpdateFlag(),
++                                    trParams.liftingScaleValues_,
++                                    trParams.dirlift_,
++                                    trParams.dirliftScale1_,
++                                    trParams.dirliftScale2_,
++                                    trParams.dirliftScale3_);
++      }
++      applyDisplacements(disp,
++                         bitDepthPosition,
++                         m,
++                         (DisplacementCoordinateSystem)
++                           baseDecodedPatch.displacementCoordinateSystem,
++                         asve.getAsveInterpolateSubdividedNormalsFlag());
++      snprintf(name, sizeof(name), "%s/f%04d_s%d_%d_lod%d.obj", dumpStagesDir,
++               dumpFrame, submeshIndexInBaseMesh, k + 2, k);
++      m.save(name);
++    }
++    printf("(stage dump) frame %d (GOF frame %d): base, subdiv and %d LoD stages -> %s\n",
++           dumpFrame, frameIndex, (int)lods.size(), dumpStagesDir);
++  }
+   return true;
+ }
+ 
+diff
+--- a/source/lib/vmeshEncoder/CMakeLists.txt	2026-12-23 11:13:07.862143700 +0100
++++ b/source/lib/vmeshEncoder/CMakeLists.txt	2026-11-09 19:42:17.000000000 +0100
+@@ -47,3 +47,7 @@
+     endif ()
+     add_compile_definitions(SHM_ENC_PATH="${SHM_ENC_PATH}")
+ endif ()
++
++# [VDMC-Improved] multi-threaded colour transfer / fitting
++find_package(OpenMP REQUIRED)
++target_link_libraries(${MYNAME} OpenMP::OpenMP_CXX)
+diff
+--- a/source/lib/vmeshEncoder/encoder.hpp	2026-12-23 11:13:07.884773600 +0100
++++ b/source/lib/vmeshEncoder/encoder.hpp	2026-11-10 18:30:52.000000000 +0100
+@@ -257,6 +257,7 @@
+   // Gof analysis
+   int32_t groupOfFramesMaxSize = 32;
+   bool    analyzeGof           = false;
++  bool    gofSplitAtIntra      = false;
+   // scalable coding
+   bool              scalableEnableFlag  = false;
+   std::string       resultPath          = {};
+@@ -376,6 +377,33 @@
+   int32_t       textureTransferSamplingSubdivisionIterationCount = 3;
+   int32_t       textureTransferPaddingBoundaryIterationCount     = 2;
+   int32_t       textureTransferPaddingDilateIterationCount       = 2;
++  // 0 (default) = off, no behavior change. Occupancy-aware box blur applied
++  // to already-sampled (occupied) texels ONLY, before any background
++  // padding/dilation runs -- see SmoothOccupiedBoundaries in
++  // transferColor.cpp for why this exists (point-cloud-based texture
++  // transfer samples each small triangle/patch independently, which shows
++  // up as a hard Voronoi-cell-like edge at every patch boundary once the
++  // output resolution is high enough for patches to fill solid).
++  int32_t       textureTransferBoundarySmoothingIterationCount    = 0;
++  // 0 (default) = off. Unlike the one above, this runs AFTER background
++  // padding/fill, and ONLY touches texels that were unoccupied before that
++  // fill ran (a persistent 1-texel seam gap between independently-sampled
++  // adjacent triangles/patches -- confirmed via direct testing that this is
++  // where the actual visible seam artifact lives, not in already-occupied
++  // texels, and that it survives a change of padding method entirely since
++  // whichever fill runs still has to bridge two mismatched real colors at
++  // that exact gap). See SmoothGapSeams in transferColor.cpp.
++  int32_t       textureTransferSeamSmoothingIterationCount        = 0;
++  // 0 (default) = off. The point-cloud color-transfer KD-tree search
++  // (transferColors, textureTransferMethod 0) is pure 3D Euclidean position
++  // with no surface/normal awareness -- on thin or folded geometry, the
++  // nearest 3D point can be on the wrong physical surface. When enabled,
++  // oversamples KD-tree candidates and rejects any whose normal disagrees
++  // with the target point's own normal by more than
++  // textureTransferNormalRejectDotThreshold before averaging. See
++  // transferColors in transferColor.cpp.
++  bool          textureTransferNormalRejectEnable                 = false;
++  double        textureTransferNormalRejectDotThreshold           = -0.1;
+   PaddingMethod textureTransferPaddingMethod =
+     PaddingMethod::SMOOTHED_PUSH_PULL;
+   double  textureTransferPaddingSparseLinearThreshold = 0.05;  //0.005
+diff
+--- a/source/lib/vmeshEncoder/encoderPreprocess.cpp	2026-12-23 11:13:07.932067200 +0100
++++ b/source/lib/vmeshEncoder/encoderPreprocess.cpp	2026-11-09 20:54:51.000000000 +0100
+@@ -33,6 +33,7 @@
+  * POSSIBILITY OF SUCH DAMAGE.
+  */
+ 
++#include <chrono>
+ #include "encoder.hpp"
+ #include <cmath>
+ #include <array>
+@@ -1083,6 +1084,73 @@
+   int globalMaxOccupiedU = 0;
+   int globalMaxOccupiedV = 0;
+ 
++  // [VDMC-Improved] Intra-frame pre-pass.
++  // Simplification (decimateInput) and UVAtlas texture parametrization of a
++  // frame depend only on that frame's source mesh: the previous-frame state
++  // they take (packedCCList, catOrderGof, maxOccupied*) is used by the
++  // orthoAtlas path only, and the inter-frame fitting that later modifies a
++  // reference frame's 'mapped' mesh runs strictly after, in the same order as
++  // before. So for UVAtlas, single submesh, no tracking, these two steps are
++  // run for all frames of the GOF in parallel up front; the sequential loop
++  // below then only does the (inter-dependent) geometry parametrization.
++  // UVAtlas/isochart is re-entrant here: its RNGs are per-object with a fixed
++  // seed and the only mutable static is a vector-reserve hint.
++  const bool parallelPrepass = !(params.baseIsSrc && params.subdivIsBase)
++                               && params.textureParameterizationType != 1
++                               && submeshCount == 1
++                               && !params.subdivInterWithMapping;
++  std::vector<TriangleMesh<MeshType>> prepassDecimateForChecksum;
++  if (parallelPrepass) {
++    std::vector<int32_t> prepassOrder(frameCount);
++    for (int32_t pi = 0; pi < frameCount; ++pi) {
++      prepassOrder[pi] =
++        decodeOrderToFrameOrderBasemesh(pi, frameCount, params.basemeshGOPList);
++    }
++    if (params.checksum) prepassDecimateForChecksum.resize(gof.size());
++    const auto prepassStart = std::chrono::steady_clock::now();
++#pragma omp parallel for schedule(dynamic, 1)
++    for (int32_t pi = 0; pi < frameCount; ++pi) {
++      const auto frameIndex = prepassOrder[pi];
++      auto&      frame      = gof[frameIndex];
++      frame.frameIndex      = frameIndex;
++      TriangleMesh<MeshType> decimate;
++      decimateInput(source.mesh(frameIndex),
++                    submeshIndex,
++                    frameIndex,
++                    frame,
++                    decimate,
++                    params);
++      if (params.checksum) prepassDecimateForChecksum[frameIndex] = decimate;
++      std::vector<ConnectedComponent<double>> unusedPreviousPackedCCList;
++      std::vector<int> unusedCatOrderGof(orientationCount, -1);
++      int              unusedMaxOccupiedU = 0;
++      int              unusedMaxOccupiedV = 0;
++      bool             trackFlag          = false;
++      textureParametrization(submeshIndex,
++                             frameIndex,
++                             decimate,
++                             frame.decimateTexture,
++                             params.texParamWidth,
++                             params.texParamHeight,
++                             params,
++                             frame.packedCCList,
++                             unusedPreviousPackedCCList,
++                             unusedCatOrderGof,
++                             unusedMaxOccupiedU,
++                             unusedMaxOccupiedV,
++                             nullptr,
++                             trackFlag,
++                             frameIndex + gofInfo.startFrameIndex_);
++    }
++    printf("[VDMC-Improved] parallel intra pre-pass (simplify + UVAtlas) for "
++           "%d frames: %.3f s\n",
++           frameCount,
++           std::chrono::duration<double>(std::chrono::steady_clock::now()
++                                         - prepassStart)
++             .count());
++    fflush(stdout);
++  }
++
+   for (int32_t processIndex = 0; processIndex < frameCount; ++processIndex) {
+     const auto frameIndex = decodeOrderToFrameOrderBasemesh(
+       processIndex, frameCount, params.basemeshGOPList);
+@@ -1105,6 +1173,44 @@
+           frameInfo.referenceFrameIndex = frameInfo.frameIndex - 1;
+         }
+       }
++    } else if (parallelPrepass) {
++      if (params.checksum) {
++        Checksum    checksum;
++        std::string eString = "decimate:  Frame[ " + std::to_string(frameIndex)
++                              + " ]submesh[" + std::to_string(submeshIndex)
++                              + "]\tdecimate ";
++        checksum.print(prepassDecimateForChecksum[frameIndex], eString);
++        prepassDecimateForChecksum[frameIndex].clear();
++        std::string tString = "decimateTexture:  Frame[ "
++                              + std::to_string(frameIndex) + " ]submesh["
++                              + std::to_string(submeshIndex)
++                              + "]\tdecimateTexture ";
++        checksum.print(frame.decimateTexture, tString);
++      }
++      auto paramsGeometryParametrization                           = params;
++      paramsGeometryParametrization.subdivisionEdgeLengthThreshold = 0;
++      paramsGeometryParametrization.intraGeoParams
++        .subdivisionEdgeLengthThreshold = 0;
++      paramsGeometryParametrization.interGeoParams
++        .subdivisionEdgeLengthThreshold = 0;
++      geometryParametrization(gof,
++                              gofInfo.frameInfo(frameIndex),
++                              frame,
++                              submeshIndex,
++                              frameIndex,
++                              frameCount,
++                              source.mesh(frameIndex),
++                              paramsGeometryParametrization,
++                              lastIntraFrameIndex,
++                              gofInfo.startFrameIndex_);
++      if (params.checksum) {
++        Checksum    checksum;
++        std::string eString =
++          "frame.base:  Frame[ " + std::to_string(frameIndex) + " ]submesh["
++          + std::to_string(submeshIndex) + "]\tframe.base ";
++        checksum.print(frame.base, eString);
++      }
++      if (params.subdivIsBase) { frame.subdiv = frame.base; }
+     } else {
+       TriangleMesh<MeshType> decimate;
+       decimateInput(source.mesh(frameIndex),
+diff
+--- a/source/lib/vmeshEncoder/geometryParametrization.cpp	2026-12-23 11:13:07.985060600 +0100
++++ b/source/lib/vmeshEncoder/geometryParametrization.cpp	2026-11-09 20:55:17.000000000 +0100
+@@ -50,6 +50,23 @@
+ #include "encoder.hpp"
+ #include "geometryDecimate.hpp"
+ 
++#include <chrono>
++// [VDMC-Improved] profiling accumulator for the fitting stages
++struct GpProf {
++  double acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++  std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
++  void lap(int k) {
++    auto n = std::chrono::steady_clock::now();
++    acc[k] += std::chrono::duration<double>(n - t).count();
++    t = n;
++  }
++  void print(const char* what) {
++    printf("[gp-prof] %s: normals %.3f fit %.3f check %.3f missed %.3f smooth %.3f other %.3f s\n",
++           what, acc[0], acc[1], acc[2], acc[3], acc[4], acc[5]);
++    fflush(stdout);
++  }
++};
++
+ namespace vmesh {
+ 
+ //============================================================================
+@@ -228,6 +245,8 @@
+                                  const KdTree<T>&       kdtree,
+                                  TriangleMesh<T>&       output) {
+   const auto pointCount = output.pointCount();
++  // [VDMC-Improved] per-vertex independent projection -> parallel, identical
++#pragma omp parallel for schedule(static)
+   for (int32_t vindex = 0; vindex < pointCount; ++vindex) {
+     int32_t    index   = 0;
+     T          sqrDist = NAN;
+@@ -669,6 +688,8 @@
+   std::vector<int32_t> missedVertices;
+   std::vector<int32_t> vadj;
+   double               smoothCoeff = params.geometrySmoothingCoeffcient;
++  GpProf               gp;
++  gp.lap(5);
+   for (int32_t it = 0; it < params.geometryFittingIterationCount; ++it) {
+     if (params.smoothDeformUpdateNormals) {
+ #if PREPROCESSING_VERBOSE
+@@ -680,21 +701,32 @@
+       std::cout << "\t Fitting...";
+ #endif
+     }
+-
++    gp.lap(0);
+     FitMesh(target, kdtreeTarget, output);
++    gp.lap(1);
+ #if PREPROCESSING_VERBOSE
+     std::cout << "\t Updating missed vertices...";
+ #endif
+     missedVertices.resize(0);
+-    for (int32_t vindex = 0; vindex < pointCount; ++vindex) {
+-      if (CheckTriangleNormalInversion(vindex,
+-                                       output,
+-                                       vertexToTriangleOutput,
+-                                       initialTriangleNormals,
+-                                       params)) {
+-        missedVertices.push_back(vindex);
++    {
++      // [VDMC-Improved] read-only test per vertex -> parallel flags, then
++      // collected in increasing vertex order (identical list)
++      std::vector<uint8_t> inverted(pointCount, 0);
++#pragma omp parallel for schedule(static)
++      for (int32_t vindex = 0; vindex < pointCount; ++vindex) {
++        inverted[vindex] = CheckTriangleNormalInversion(vindex,
++                                                        output,
++                                                        vertexToTriangleOutput,
++                                                        initialTriangleNormals,
++                                                        params)
++                             ? 1
++                             : 0;
++      }
++      for (int32_t vindex = 0; vindex < pointCount; ++vindex) {
++        if (inverted[vindex]) missedVertices.push_back(vindex);
+       }
+     }
++    gp.lap(2);
+ 
+     for (int i = 0; i < pointCount && params.smoothingDeformSmoothMotion;
+          ++i) {
+@@ -708,6 +740,7 @@
+                          vtags,
+                          ttags,
+                          params);
++    gp.lap(3);
+ #if PREPROCESSING_VERBOSE
+     std::cout << '[' << missedVertices.size() << ']';
+     std::cout << "\t Smoothing[" << smoothCoeff << "]...";
+@@ -721,6 +754,7 @@
+                                   ttags,
+                                   smoothCoeff);
+     }
++    gp.lap(4);
+     for (int i = 0; i < pointCount && params.smoothingDeformSmoothMotion;
+          ++i) {
+       output.setPoint(i, output.point(i) + initialPositions[i]);
+@@ -730,6 +764,8 @@
+ #endif
+     smoothCoeff *= params.geometrySmoothingCoeffcientDecayRatio;
+   }
++  gp.lap(5);
++  gp.print("Deform");
+ }
+ 
+ //----------------------------------------------------------------------------
+diff
+--- a/source/lib/vmeshEncoder/sequenceInfo.cpp	2026-12-23 11:13:08.003930700 +0100
++++ b/source/lib/vmeshEncoder/sequenceInfo.cpp	2026-11-10 18:30:52.000000000 +0100
+@@ -268,7 +268,8 @@
+                        const int                            maxGOFSize,
+                        const bool                           analyzeGof,
+                        const std::vector<BaseMeshGOPEntry>& GOPList,
+-                       const std::string&                   inputPath) {
++                       const std::string&                   inputPath,
++                       const bool gofSplitAtIntra) {
+   printf("SequenceInfo generate analyzeGof = %d \n",
+          static_cast<int>(analyzeGof));
+   startFrame_           = startFrame;
+@@ -327,7 +328,10 @@
+         ++coherentFrameCount;
+       }
+ 
+-      if (framesInGOF + coherentFrameCount <= maxGOFSize) {
++      // gofSplitAtIntra: every run of frames sharing one reference (a new intra base mesh, i.e. a new
++      // topology and texture atlas) starts its own GOF, so its texture is the GOF's intra-coded first picture.
++      if (framesInGOF == 0
++          || (!gofSplitAtIntra && framesInGOF + coherentFrameCount <= maxGOFSize)) {
+         framesInGOF += coherentFrameCount;
+       } else {
+         const auto start = startFrameIndexGOF;
+diff
+--- a/source/lib/vmeshEncoder/sequenceInfo.hpp	2026-12-23 11:13:08.016090400 +0100
++++ b/source/lib/vmeshEncoder/sequenceInfo.hpp	2026-11-10 18:30:52.000000000 +0100
+@@ -60,7 +60,8 @@
+                int                                  maxGOFSize,
+                bool                                 analyzeGof,
+                const std::vector<BaseMeshGOPEntry>& GOPList,
+-               const std::string&                   inputPath);
++               const std::string&                   inputPath,
++               bool                                 gofSplitAtIntra = false);
+   int generate(const int frameCount, const int startFrame, const int gofSize);
+   int applyGOP(const std::vector<BaseMeshGOPEntry>& GOPList,
+                const std::string&                   inputPath);
+diff
+--- a/source/lib/vmeshEncoder/transferColor.cpp	2026-12-23 11:13:08.050635400 +0100
++++ b/source/lib/vmeshEncoder/transferColor.cpp	2026-11-09 20:23:33.000000000 +0100
+@@ -45,6 +45,18 @@
+ 
+ #include <nanoflann/nanoflann.hpp>
+ #include <unordered_map>
++#include <chrono>
++#include <cstring>
++
++// [VDMC-Improved] step timer for profiling the colour transfer
++struct TcTimer {
++  std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
++  void lap(const char* name) {
++    auto n = std::chrono::steady_clock::now();
++    printf("[tc-prof] %-22s %8.3f s\n", name, std::chrono::duration<double>(n - t).count());
++    fflush(stdout); t = n;
++  }
++};
+ 
+ namespace vmesh {
+ 
+@@ -482,7 +494,9 @@
+                const double     maxColorDist2FwdParam,
+                const double     maxColorDist2BwdParam,
+                const bool       excludeColorOutlier,
+-               const double     thresholdColorOutlierDist) {
++               const double     thresholdColorOutlierDist,
++               const bool       useNormalReject,
++               const double     normalRejectDotThreshold) {
+   printf("transferColors\n");
+   const size_t pointCountSource = source.getPositionCount();
+   const size_t pointCountTarget = target.getPositionCount();
+@@ -503,18 +517,114 @@
+                                        ? maxColorDist2BwdParam
+                                        : std::numeric_limits<double>::max();
+ 
+-  KdTreeModel            kdtreeSource(source);
++  TcTimer tcx;
++  // [VDMC-Improved] Same result as the reference implementation, reordered:
++  //  * With fixWeight (always on) the blend weight w is 0, so when a target
++  //    point has backward candidates its colour is centroid2 alone, and the
++  //    forward colour (refinedColors1) is only read when the backward list is
++  //    empty, for lossless attributes, or when searchRange > 0 (it then enters
++  //    the e1 error term). The forward k-NN search is therefore run for those
++  //    points only.
++  //  * The backward 1-NN queries run in parallel into flat arrays; the
++  //    candidates are then appended in the original source order, so every
++  //    list (and its later std::sort) is identical to the serial code.
++  //  * Per-target sort + centroid/blend are independent and run in parallel.
+   std::vector<glm::vec3> refinedColors1;
+   refinedColors1.resize(pointCountTarget);
+-  // ==========================================================================================
+-  //                                     Forward direction
+-  // ==========================================================================================
+-  // for each target point indexed by index, derive the refined color as
+-  // refinedColors1[index]
+-  ModelResult result;
++
++  struct DistColorFloat {
++    double    dist;
++    glm::vec3 color;
++  };
++  // Both k-d trees are independent: build them concurrently. (The source tree
++  // is only used if some target point needs the forward pass, which is
++  // practically always the case.)
++  KdTreeModel kdtreeTarget;
++  KdTreeModel kdtreeSource;
++#pragma omp parallel sections
++  {
++#pragma omp section
++    { kdtreeTarget.init(target); }
++#pragma omp section
++    { kdtreeSource.init(source); }
++  }
++  tcx.lap("  kdtree builds (both)");
++  std::vector<std::vector<DistColorFloat>> refinedColorsDists2;
++  refinedColorsDists2.resize(pointCountTarget);
++  {
++    const int64_t       kB = numNeighborsColorTransferBwd;
++    const int64_t       nS = int64_t(pointCountSource);
++    std::vector<size_t> bIdx(size_t(nS * kB));
++    std::vector<double> bDist(size_t(nS * kB));
++#pragma omp parallel
++    {
++      ModelResult r;
++#pragma omp for schedule(dynamic, 8192)
++      for (int64_t si = 0; si < nS; ++si) {
++        kdtreeTarget.search(source.fetchPosition(size_t(si)), size_t(kB), r);
++        for (int64_t i = 0; i < kB; ++i) {
++          bIdx[size_t(si * kB + i)]  = r.indices(int(i));
++          bDist[size_t(si * kB + i)] = r.dist(int(i));
++        }
++      }
++    }
++    for (int64_t si = 0; si < nS; ++si) {
++      const auto color = source.fetchColor(size_t(si));
++      for (int64_t i = 0; i < kB; ++i) {
++        const double d = bDist[size_t(si * kB + i)];
++        if (d <= maxGeometryDist2Bwd) {
++          refinedColorsDists2[bIdx[size_t(si * kB + i)]].push_back(
++            DistColorFloat{d, color});
++        }
++      }
++    }
++  }
++  tcx.lap("  backward 1-NN");
++
++  const int64_t        nT = int64_t(pointCountTarget);
++  std::vector<uint8_t> needFwd(pointCountTarget, 0);
++  size_t               needCount = 0;
+   for (size_t index = 0; index < pointCountTarget; ++index) {
+-    kdtreeSource.search(
+-      target.fetchPosition(index), numNeighborsColorTransferFwd, result);
++    if (losslessAttribute || searchRange != 0
++        || refinedColorsDists2[index].empty()) {
++      needFwd[index] = 1;
++      ++needCount;
++    }
++  }
++  if (needCount > 0) {
++    const int32_t normalRejectOversample = numNeighborsColorTransferFwd * 4;
++#pragma omp parallel
++    {
++      ModelResult wideResult;
++      ModelResult result;
++#pragma omp for schedule(dynamic, 4096)
++      for (int64_t sindex = 0; sindex < nT; ++sindex) {
++        if (needFwd[size_t(sindex)] == 0) { continue; }
++        const size_t index = size_t(sindex);
++    if (useNormalReject && source.hasNormals() && target.hasNormals()) {
++      kdtreeSource.search(
++        target.fetchPosition(index), normalRejectOversample, wideResult);
++      glm::vec3 targetNormal = glm::normalize(target.fetchNormal(index));
++      result.resize(0);
++      for (size_t i = 0;
++           i < wideResult.size()
++           && result.size() < size_t(numNeighborsColorTransferFwd);
++           ++i) {
++        glm::vec3 srcNormal =
++          glm::normalize(source.fetchNormal(wideResult.indices(i)));
++        if (glm::dot(srcNormal, targetNormal) < normalRejectDotThreshold)
++          continue;
++        result.pushBack({wideResult.indices(i), wideResult.dist(i)});
++      }
++      if (result.size() == 0) {
++        // fallback: keep the single nearest point even if its normal
++        // mismatches, rather than leave this texel unfilled
++        result.pushBack({wideResult.indices(0), wideResult.dist(0)});
++      }
++    } else {
++      kdtreeSource.search(
++        target.fetchPosition(index), numNeighborsColorTransferFwd, result);
++    }
+     // keep the points that satisfy geometry dist threshold
+     while (true) {
+       if (result.size() == 1) { break; }
+@@ -607,48 +717,22 @@
+         }
+       }
+     }
+-  }
+-  kdtreeSource.clear();
+-
+-  // ==========================================================================================
+-  //                                  Backward direction
+-  // ==========================================================================================
+-  // for each target point, derive a vector of source candidate points as
+-  // colorsDists2.
+-  // colorsDists2 is iteratively refined (by removing the farthest points) until
+-  // the
+-  // std of remaining colors in it is smaller than a threshold.
+-
+-  struct DistColorFloat {
+-    double    dist;
+-    glm::vec3 color;
+-  };
+-  KdTreeModel                              kdtreeTarget(target);
+-  std::vector<std::vector<DistColorFloat>> refinedColorsDists2;
+-  refinedColorsDists2.resize(pointCountTarget);
+-  // populate refinedColorsDists2
+-  for (size_t index = 0; index < pointCountSource; ++index) {
+-    const auto color = source.fetchColor(index);
+-    kdtreeTarget.search(
+-      source.fetchPosition(index), numNeighborsColorTransferBwd, result);
+-    // keep the points that satisfy geometry dist threshold
+-    for (int i = 0; i < result.size(); ++i) {
+-      if (result.dist(i) <= maxGeometryDist2Bwd) {
+-        refinedColorsDists2[result.indices(i)].push_back(
+-          DistColorFloat{result.dist(i), color});
+       }
+     }
+   }
+-  // sort refinedColorsDists2 according to distance
+-  for (size_t index = 0; index < pointCountTarget; ++index) {
++  printf("transferColors: forward k-NN for %zu / %zu target points\n",
++         needCount,
++         pointCountTarget);
++  tcx.lap("  forward k-NN (needed)");
++
++#pragma omp parallel for schedule(dynamic, 4096)
++  for (int64_t sindex = 0; sindex < nT; ++sindex) {
++    const size_t index = size_t(sindex);
+     std::sort(refinedColorsDists2[index].begin(),
+               refinedColorsDists2[index].end(),
+-              [](DistColorFloat& dc1, DistColorFloat& dc2) {
++              [](const DistColorFloat& dc1, const DistColorFloat& dc2) {
+                 return dc1.dist < dc2.dist;
+               });
+-  }
+-  // compute centroid2
+-  for (size_t index = 0; index < pointCountTarget; ++index) {
+     const auto color1 =
+       refinedColors1[index];  // refined color derived in forward direction
+     auto& colorsDists2 =
+@@ -839,6 +923,7 @@
+       }
+     }
+   }
++  tcx.lap("  sort+centroid/blend");
+   return true;
+ }
+ 
+@@ -997,14 +1082,25 @@
+   // we will now sample between min and max over the three dimensions, using resolution
+   // by throwing rays from the three orthogonal faces of the box XY, XZ, YZ
+ 
+-  // to prevent storing duplicate points, we use a ModelBuilder
+-  mm::ModelBuilder builder(output);
+-
+-  size_t skipped = 0;  // number of degenerate triangles
+-
+-  // for each triangle
+-  for (size_t triIdx = 0; triIdx < input.triangles.size() / 3; ++triIdx) {
+-    const auto& image = mm::getImage(tex_map, input.triangleMatIdx[triIdx]);
++  // [VDMC-Improved] Same samples, same order, same duplicate removal as the
++  // original mm::ModelBuilder loop:
++  //  1. every triangle is ray-cast independently, in parallel, into its own
++  //     buffer (pure arithmetic + read-only texture fetches);
++  //  2. the buffers are then visited in triangle order and de-duplicated with
++  //     an open-addressing hash table using exactly ModelBuilder's equality
++  //     (CompareVertex<true,true,true,true>: pos, uv, col and nrm all equal;
++  //     -0.0f == +0.0f), keeping the first occurrence.
++  // ModelBuilder's std::map (millions of red-black-tree inserts per call) was
++  // the dominant cost of the colour transfer.
++  const size_t                         triangleCount = input.triangles.size() / 3;
++  std::vector<std::vector<mm::Vertex>> triSamples(triangleCount);
++  std::vector<uint8_t>                 triSkipped(triangleCount, 0);
++  const int64_t                        triCountI = int64_t(triangleCount);
++#pragma omp parallel for schedule(dynamic, 64)
++  for (int64_t triIdxI = 0; triIdxI < triCountI; ++triIdxI) {
++    const size_t triIdx = size_t(triIdxI);
++    auto&        out    = triSamples[triIdx];
++    const auto&  image  = mm::getImage(tex_map, input.triangleMatIdx[triIdx]);
+ 
+     if (logProgress)
+       std::cout << '\r' << triIdx << "/" << input.triangles.size() / 3
+@@ -1023,7 +1119,7 @@
+ 
+     // check if triangle is not degenerate
+     if (mm::Geometry::triangleArea(v1.pos, v2.pos, v3.pos) < DBL_EPSILON) {
+-      ++skipped;
++      triSkipped[triIdx] = 1;
+       continue;
+     }
+ 
+@@ -1157,20 +1253,89 @@
+               v.hasColor = true;
+             }
+ 
+-            // add the vertex
+-            builder.pushVertex(v);
++            // add the vertex (de-duplicated below, in triangle order)
++            out.push_back(v);
+           }
+         }
+       }
+     }
+   }
++  size_t skipped = 0;  // number of degenerate triangles
++  size_t total   = 0;
++  for (size_t t = 0; t < triangleCount; ++t) {
++    skipped += triSkipped[t];
++    total += triSamples[t].size();
++  }
++  auto fkey = [](float x) -> uint64_t {
++    if (x == 0.0F) return 0;  // -0.0f and +0.0f are equal for CompareVertex
++    uint32_t u;
++    std::memcpy(&u, &x, sizeof(u));
++    return u;
++  };
++  auto mix = [](uint64_t h) -> uint64_t {
++    h ^= h >> 33;
++    h *= 0xff51afd7ed558ccdULL;
++    h ^= h >> 33;
++    h *= 0xc4ceb9fe1a85ec53ULL;
++    h ^= h >> 33;
++    return h;
++  };
++  auto vhash = [&](const mm::Vertex& v) -> uint64_t {
++    const float f[11] = {v.pos.x, v.pos.y, v.pos.z, v.uv.x,  v.uv.y, v.col.x,
++                         v.col.y, v.col.z, v.nrm.x, v.nrm.y, v.nrm.z};
++    uint64_t    h     = 0x9e3779b97f4a7c15ULL;
++    for (float x : f)
++      h = mix(h ^ (fkey(x) + 0x9e3779b97f4a7c15ULL + (h << 6)));
++    return h;
++  };
++  auto vequal = [](const mm::Vertex& a, const mm::Vertex& b) {
++    return a.pos.x == b.pos.x && a.pos.y == b.pos.y && a.pos.z == b.pos.z
++           && a.uv.x == b.uv.x && a.uv.y == b.uv.y && a.col.x == b.col.x
++           && a.col.y == b.col.y && a.col.z == b.col.z && a.nrm.x == b.nrm.x
++           && a.nrm.y == b.nrm.y && a.nrm.z == b.nrm.z;
++  };
++  size_t cap = 1;
++  while (cap < total * 2 + 16) cap <<= 1;
++  const size_t                   mask = cap - 1;
++  std::vector<const mm::Vertex*> table(cap, nullptr);
++  size_t                         foundCount = 0;
++  output.vertices.reserve(output.vertices.size() + total * 3);
++  for (size_t triIdx = 0; triIdx < triangleCount; ++triIdx) {
++    for (const auto& v : triSamples[triIdx]) {
++      size_t slot = size_t(vhash(v)) & mask;
++      bool   dup  = false;
++      while (table[slot] != nullptr) {
++        if (vequal(*table[slot], v)) {
++          dup = true;
++          break;
++        }
++        slot = (slot + 1) & mask;
++      }
++      if (dup) {
++        foundCount++;
++        continue;
++      }
++      table[slot] = &v;
++      for (glm::vec3::length_type c = 0; c < 3; c++)
++        output.vertices.push_back(v.pos[c]);
++      if (v.hasNormal)
++        for (glm::vec3::length_type c = 0; c < 3; c++)
++          output.normals.push_back(v.nrm[c]);
++      if (v.hasUVCoord)
++        for (glm::vec3::length_type c = 0; c < 2; c++)
++          output.uvcoords.push_back(v.uv[c]);
++      if (v.hasColor)
++        for (glm::vec3::length_type c = 0; c < 3; c++)
++          output.colors.push_back(v.col[c]);
++    }
++  }
+   if (logProgress) std::cout << std::endl;
+   if (verbose) {
+     if (skipped != 0)
+       std::cout << "Skipped " << skipped << " degenerate triangles"
+                 << std::endl;
+-    if (builder.foundCount != 0)
+-      std::cout << "Skipped " << builder.foundCount << " duplicate vertices"
++    if (foundCount != 0)
++      std::cout << "Skipped " << foundCount << " duplicate vertices"
+                 << std::endl;
+     std::cout << "Generated " << output.vertices.size() / 3 << " points"
+               << std::endl;
+@@ -1703,6 +1868,7 @@
+   Frame<uint8_t>&                    reconstructedTexture,
+   Plane<uint8_t>&                    ocm,
+   const VMCEncoderParameters&        params) {
++  TcTimer tc;
+   // Src
+   mm::Model srcObj, srcDequantize, srcReindex, srcSample;
+   convertToModel(targetMesh, srcObj);
+@@ -1712,9 +1878,12 @@
+     srcMap[i] = mm::ImagePtr(new mm::Image());
+     convertToImage(targetTexture[i], *srcMap[i]);
+   }
++  tc.lap("src convert");
+   dequantize(srcObj, srcDequantize, params);
++  tc.lap("src dequantize");
+   srcObj.reset();
+   reindex(srcDequantize, srcReindex, params);
++  tc.lap("src reindex");
+   srcDequantize.reset();
+   sample(srcReindex,
+          srcMap,
+@@ -1724,6 +1893,7 @@
+          params,
+          reconstructedTexture.width(),
+          reconstructedTexture.height());
++  tc.lap("src sample");
+   srcReindex.reset();
+   srcMap.clear();
+ 
+@@ -1733,9 +1903,11 @@
+   recMap.resize(1);
+   recMap[0] = mm::ImagePtr(new mm::Image());
+   convertToModel(reconstructedMesh, recObj);
++  tc.lap("rec convert");
+   dequantize(recObj, recDequantize, params, false);
+   recObj.reset();
+   reindex(recDequantize, recReindex, params);
++  tc.lap("rec dequant+reindex");
+   recDequantize.reset();
+ 
+   if (params.textureTransferMethod == 3) {
+@@ -1761,6 +1933,7 @@
+            params,
+            reconstructedTexture.width(),
+            reconstructedTexture.height());
++  tc.lap("rec sample");
+     recReindex.reset();
+     switch (params.textureTransferMethod) {
+     case 0:
+@@ -1782,7 +1955,9 @@
+         1000 * 256,  // maxColorDist2Fwd
+         1000 * 256,  // maxColorDist2Bwd
+         false,       // excludeColorOutlier
+-        10);         // thresholdColorOutlierDist
++        10,          // thresholdColorOutlierDist
++        params.textureTransferNormalRejectEnable,
++        params.textureTransferNormalRejectDotThreshold);
+       break;
+     case 1: transferColorsSimple(srcSample, recSample); break;
+     case 2:
+@@ -1798,11 +1973,13 @@
+       exit(-1);
+       break;
+     }
++  tc.lap("transferColors");
+     srcSample.reset();
+ 
+     // update uv map
+     updateUVMap(recSample, reconstructedTexture, params, ocm);
+     recSample.reset();
++    tc.lap("updateUVMap");
+   }
+   return 0;
+ }
+@@ -2123,10 +2300,119 @@
+ 
+ //----------------------------------------------------------------------------
+ 
++// Blends each OCCUPIED texel with its occupied neighbors only (unoccupied
++// neighbors are skipped entirely, so this never bleeds into/from the
++// background -- that's PushPull/DilatePadding's job, run separately
++// afterward). Point-cloud-based texture transfer (the only path that doesn't
++// crash on this pipeline's decimated+AI-subdivided topology -- see
++// textureTransferBasedPointcloud) samples each small triangle/patch's color
++// independently via nearest-source-point lookup, with no continuity
++// constraint between neighboring patches. At low output resolution this is
++// invisible (neighboring patches rarely both have enough texels to produce
++// adjacent filled pixels at all -- see textureVideoResolution's own
++// discussion of the '+'-point sparsity bug). Once resolution is high enough
++// for patches to actually fill solid, their independently-sampled colors
++// meet at a shared boundary and visibly mismatch -- a hard Voronoi-cell-like
++// edge along every patch/triangle boundary. This softens exactly that,
++// without touching real per-triangle detail more than `iterations` texels
++// away from a boundary.
++static void
++SmoothOccupiedBoundaries(Frame<uint8_t>& texture,
++                         const Plane<uint8_t>& occupancy,
++                         int32_t                iterations) {
++  if (iterations <= 0) return;
++  const int32_t width  = texture.width();
++  const int32_t height = texture.height();
++  Frame<uint8_t> tmp(width, height, texture.colourSpace());
++
++  for (int32_t it = 0; it < iterations; ++it) {
++    tmp = texture;
++    for (int32_t y = 0; y < height; ++y) {
++      for (int32_t x = 0; x < width; ++x) {
++        if (occupancy.get(y, x) == uint8_t(0)) continue;
++        for (size_t cc = 0; cc < 3; ++cc) {
++          int32_t sum = 0, count = 0;
++          for (int32_t dy = -1; dy <= 1; ++dy) {
++            int32_t ny = y + dy;
++            if (ny < 0 || ny >= height) continue;
++            for (int32_t dx = -1; dx <= 1; ++dx) {
++              int32_t nx = x + dx;
++              if (nx < 0 || nx >= width) continue;
++              if (occupancy.get(ny, nx) == uint8_t(0)) continue;
++              sum += texture.plane(cc).get(ny, nx);
++              ++count;
++            }
++          }
++          if (count > 0)
++            tmp.plane(cc).set(y, x, uint8_t((sum + count / 2) / count));
++        }
++      }
++    }
++    texture.swap(tmp);
++  }
++}
++
++// Unlike SmoothOccupiedBoundaries above (which only ever touches texels that
++// were ALREADY occupied, and empirically does nothing for the seam-line
++// artifact -- confirmed by direct A/B test), this targets exactly the
++// texels that were NOT occupied before padding ran (a 1-texel-wide gap left
++// between independently-rasterized adjacent triangles/patches -- neither
++// PUSH_PULL nor SMOOTHED_PUSH_PULL leaves this gap unfilled, but whichever
++// runs has to bridge it using two DIFFERENT real triangles' colors on
++// either side, producing a persistent, oddly-colored thin seam regardless
++// of which padding method is chosen -- confirmed by direct A/B test of
++// both). Blends only those gap texels with their full neighborhood
++// (occupied and unoccupied alike, since by the time this runs every texel
++// has SOME color) across `iterations` passes, leaving texels that were
++// always real geometry completely untouched.
++static void
++SmoothGapSeams(Frame<uint8_t>&       texture,
++              const Plane<uint8_t>& originalOccupancy,
++              int32_t                iterations) {
++  if (iterations <= 0) return;
++  const int32_t width  = texture.width();
++  const int32_t height = texture.height();
++  Frame<uint8_t> tmp(width, height, texture.colourSpace());
++
++  for (int32_t it = 0; it < iterations; ++it) {
++    tmp = texture;
++    for (int32_t y = 0; y < height; ++y) {
++      for (int32_t x = 0; x < width; ++x) {
++        if (originalOccupancy.get(y, x) != uint8_t(0)) continue;
++        for (size_t cc = 0; cc < 3; ++cc) {
++          int32_t sum = 0, count = 0;
++          for (int32_t dy = -1; dy <= 1; ++dy) {
++            int32_t ny = y + dy;
++            if (ny < 0 || ny >= height) continue;
++            for (int32_t dx = -1; dx <= 1; ++dx) {
++              int32_t nx = x + dx;
++              if (nx < 0 || nx >= width) continue;
++              sum += texture.plane(cc).get(ny, nx);
++              ++count;
++            }
++          }
++          if (count > 0)
++            tmp.plane(cc).set(y, x, uint8_t((sum + count / 2) / count));
++        }
++      }
++    }
++    texture.swap(tmp);
++  }
++}
++
++//----------------------------------------------------------------------------
++
+ void
+ TransferColor::dilateTexture(Frame<uint8_t>&             reconstructedTexture,
+                              Plane<uint8_t>&             occupancy,
+                              const VMCEncoderParameters& params) {
++  Plane<uint8_t> originalOccupancy = occupancy;  // snapshot before any fill marks texels occupied
++
++  if (params.textureTransferBoundarySmoothingIterationCount != 0) {
++    SmoothOccupiedBoundaries(reconstructedTexture,
++                             occupancy,
++                             params.textureTransferBoundarySmoothingIterationCount);
++  }
+   if (params.textureTransferPaddingDilateIterationCount != 0) {
+     Frame<uint8_t> tmpTexture;
+     Plane<uint8_t> tmpOccupancy;
+@@ -2152,6 +2438,11 @@
+              == PaddingMethod::HARMONIC_FILL) {
+     HarmonicBackgroundFill(reconstructedTexture, occupancy);
+   }
++  if (params.textureTransferSeamSmoothingIterationCount != 0) {
++    SmoothGapSeams(reconstructedTexture,
++                   originalOccupancy,
++                   params.textureTransferSeamSmoothingIterationCount);
++  }
+ }
+ 
+ //----------------------------------------------------------------------------
+@@ -2161,6 +2452,13 @@
+                              Plane<uint8_t>& occupancy,
+                              Frame<uint8_t>& pastReconstructedTexture,
+                              const VMCEncoderParameters& params) {
++  Plane<uint8_t> originalOccupancy = occupancy;  // snapshot before any fill marks texels occupied
++
++  if (params.textureTransferBoundarySmoothingIterationCount != 0) {
++    SmoothOccupiedBoundaries(reconstructedTexture,
++                             occupancy,
++                             params.textureTransferBoundarySmoothingIterationCount);
++  }
+   if (params.textureTransferPaddingDilateIterationCount != 0) {
+     Frame<uint8_t> tmpTexture;
+     Plane<uint8_t> tmpOccupancy;
+@@ -2173,6 +2471,11 @@
+   }
+   //now copy the background from the previous frame
+   CopyBackground(reconstructedTexture, occupancy, pastReconstructedTexture);
++  if (params.textureTransferSeamSmoothingIterationCount != 0) {
++    SmoothGapSeams(reconstructedTexture,
++                   originalOccupancy,
++                   params.textureTransferSeamSmoothingIterationCount);
++  }
+ }
+ 
+ //----------------------------------------------------------------------------
+@@ -2272,12 +2575,14 @@
+                           srcTri2tgtTri,
+                           params);
+   }
++  TcTimer tcd;
+   if (usePastTexture) {
+     dilateTexture(
+       reconstructedTexture, occupancy, pastReconstructedTexture, params);
+   } else if (enablePadding) {
+     dilateTexture(reconstructedTexture, occupancy, params);
+   }
++  tcd.lap("dilate/padding");
+ 
+   if (params.invertOrientation) { reconstructedMesh.invertOrientation(); }
+ 
+diff
+--- a/source/wrapper/videoDecoder/vvVideoDecoder.cpp	2026-12-23 11:13:08.412936400 +0100
++++ b/source/wrapper/videoDecoder/vvVideoDecoder.cpp	2026-11-09 19:09:43.000000000 +0100
+@@ -30,7 +30,7 @@
+  * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
+  * THE POSSIBILITY OF SUCH DAMAGE.
+  */
+-#if defined(USE_VV_VIDEO_CODEC)
++#if 0  // defined(USE_VV_VIDEO_CODEC): local change, does not compile and its factory case is disabled ("TODO: broken")
+ 
+ #  include "vvVideoDecoder.hpp"
+ #  include "vvVideoDecoderImpl.hpp"
+diff
+--- a/source/wrapper/videoEncoder/vvVideoEncoder.cpp	2026-12-23 11:13:08.639783800 +0100
++++ b/source/wrapper/videoEncoder/vvVideoEncoder.cpp	2026-11-09 19:09:43.000000000 +0100
+@@ -31,6 +31,7 @@
+  * THE POSSIBILITY OF SUCH DAMAGE.
+  */
+ #if defined(USE_VV_VIDEO_CODEC)
++#  include <cstdlib>
+ #  include "util/image.hpp"
+ #  include "vvVideoEncoder.hpp"
+ #  include "vvVideoEncoderImpl.hpp"
+@@ -78,10 +79,18 @@
+   } else {
+     cmd << " --InputChromaFormat=420";
+   }
+-  // Disable multithreading
+-  cmd << " --threads=1 ";
+-  cmd << " --MaxParallelFrames=1 ";
+-  cmd << " --TileParallelCtuEnc=0 ";
++  // Multithreading: off by default (reference behaviour). VDMC_VV_THREADS=<n> (n > 1) lets VVenC use n
++  // threads (local change for faster encodes; the bitstream stays a valid VVC stream).
++  int vvThreads = 1;
++  if (const char* env = std::getenv("VDMC_VV_THREADS")) {
++    int n = std::atoi(env);
++    if (n > 1) vvThreads = n;
++  }
++  cmd << " --threads=" << vvThreads << " ";
++  if (vvThreads == 1) {
++    cmd << " --MaxParallelFrames=1 ";
++    cmd << " --TileParallelCtuEnc=0 ";
++  }
+   // cmd << " --WppBitEqual=0 ";
+ 
+   // if ( params.transquantBypassEnable_ != 0 ) { cmd << " --TransquantBypassEnable=1"; }
+diff
+--- a/cfg/hm/displacements-ai.cfg	2026-12-23 11:13:04.399554300 +0100
++++ b/cfg/hm/displacements-ai.cfg	2026-11-09 19:09:44.000000000 +0100
+@@ -38,7 +38,11 @@
+ FDM                           : 1           # Fast Decision for Merge RD cost
+ 
+ #======== Quantization =============
+-QP                            : 8           # Quantization parameter(0-51)
++QP                            : 28          # Quantization parameter(0-51) -- raised from 8 (near-
++                                            # lossless, MPEG's own CTC reference default) for speed.
++                                            # HM's RDO search cost grows sharply as QP approaches 0;
++                                            # this was the single biggest per-frame time sink observed
++                                            # (a ~32min single frame with everything else identical).
+ MaxDeltaQP                    : 0           # CU-based multi-QP optimization
+ MaxCuDQPDepth                 : 0           # Max depth of a minimum CuDQP for sub-LCU-level delta QP
+ DeltaQpRD                     : 0           # Slice-based multi-QP optimization

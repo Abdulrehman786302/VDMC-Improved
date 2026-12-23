@@ -1,0 +1,13 @@
+build/
+build_*/
+*.log
+/dependencies/directx-headers/
+/dependencies/directx-math/
+/dependencies/directx-mesh/
+/dependencies/hm/
+/dependencies/mmetric/
+/dependencies/tinyply/
+/dependencies/uvatlas/
+/dependencies/vtm/
+/dependencies/vvdec/
+/dependencies/vvenc/

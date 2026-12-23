@@ -1,0 +1,24 @@
+diff --git a/source/lib/include/mmModel.h b/source/lib/include/mmModel.h
+index 7cb62be..1ce942d 100755
+--- a/source/lib/include/mmModel.h
++++ b/source/lib/include/mmModel.h
+@@ -680,6 +680,19 @@ inline bool reorder( const Model& input, std::string sorting, Model& output ) {
+   output.triangles.resize(3 * triIdx);
+   output.triangleMatIdx.resize(triIdx);
+ 
++  // output is single-indexed at this point (each unique pos+normal+uv+color
++  // combination became one vertex via the fetchTriangle-based dedup above, so
++  // triangles[] alone indexes every attribute array uniformly) -- but nothing
++  // above ever populates trianglesuv, so it's left permanently empty even
++  // though hasUvCoord/output.uvcoords are non-empty. Downstream code (e.g.
++  // transferColor.cpp's fetchTriangle-based UV lookup during point-cloud
++  // sampling) needs trianglesuv present whenever uvcoords is non-empty, so
++  // mirror triangles[] into it here -- confirmed via direct build diagnostics
++  // that this was the reason color transfer silently produced an all-black
++  // texture (trianglesuv.size()==0 right where UV lookup happens, despite
++  // uvcoords.size() being correctly non-zero).
++  if (!output.uvcoords.empty()) { output.trianglesuv = output.triangles; }
++
+   return true;
+ }
+ 
